@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Makes rustyfiles this user's file manager, or gives the place back to the one before it.
+# Usage: rustyfiles-default on | off | status        (as yourself, not as root)
+#
+# "on" changes, for this user only:
+#   - the program folders open with (inode/directory in mimeapps.list)
+#   - "Show in folder" of browsers and other programs (org.freedesktop.FileManager1 on the session bus)
+#   - KDE Plasma: Meta+E, when Dolphin or nobody has it
+# What was there before is written down first, and "off" puts it back.
+set -euo pipefail
+
+ID=com.rustyfiles.linux.desktop
+EXE=/usr/bin/rustyfiles
+DOLPHIN=org.kde.dolphin.desktop
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/rustyfiles"
+SAVED="$STATE/previous-file-manager"
+SERVICE="$DATA/dbus-1/services/org.rustyfiles.FileManager1.service"
+ENTRY="$DATA/applications/$ID"
+META_E=$((0x10000000 | 0x45)) # Qt::META | Qt::Key_E
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+is_kde() { [[ ":${XDG_CURRENT_DESKTOP:-}:" == *:KDE:* ]]; }
+current() { xdg-mime query default inode/directory 2>/dev/null || true; }
+saved() { [[ -f $SAVED ]] && sed -n "s/^$1=//p" "$SAVED" | head -n1 || true; }
+
+# kde-mimeapps.list comes before mimeapps.list on KDE: a folder program named there would win over the one xdg-mime sets.
+kde_list_has_folders() { [[ -f $CONFIG/kde-mimeapps.list ]] && grep -q '^inode/directory=' "$CONFIG/kde-mimeapps.list"; }
+
+set_folders() {
+    mkdir -p "$CONFIG"
+    # (on Plasma 6 it complains that qtpaths is missing and works all the same; the result is checked below)
+    xdg-mime default "$1" inode/directory 2>/dev/null || true
+    if kde_list_has_folders; then
+        sed -i "s|^inode/directory=.*|inode/directory=$1;|" "$CONFIG/kde-mimeapps.list"
+    fi
+}
+
+# KDE reads desktop entries and defaults from a cache of its own.
+refresh() {
+    if command -v kbuildsycoca6 >/dev/null; then kbuildsycoca6 >/dev/null 2>&1 || true; fi
+    busctl --user call org.freedesktop.DBus / org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
+    # A panel that looked for our icon before it was installed remembers that there is none, and shows no icon until the next
+    # sign-in: this is KDE's own word that icons changed (one signal per icon group).
+    local group
+    for group in 0 1 2 3 4 5; do
+        busctl --user emit /KIconLoader org.kde.KIconLoader iconChanged i "$group" >/dev/null 2>&1 || true
+    done
+}
+
+# The program that answers "Show in folder" right now, or nothing. A running Dolphin keeps the name until it ends.
+folder_service_owner() {
+    local pid
+    pid="$(busctl --user --json=short call org.freedesktop.DBus / org.freedesktop.DBus GetConnectionUnixProcessID s \
+        org.freedesktop.FileManager1 2>/dev/null | sed -n 's/.*"data":\[\([0-9]*\)\].*/\1/p')"
+    if [[ -n $pid ]]; then ps -o comm= -p "$pid" || true; fi
+}
+
+# Global shortcuts are asked of the running service. On Wayland that is KWin itself, which writes kglobalshortcutsrc from its
+# own memory, so a change made in the file would be lost.
+accel() { busctl --user --json=short call org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel "$@" 2>/dev/null; }
+# Who has Meta+E: the component's name (org.kde.dolphin.desktop), or nothing.
+meta_e_owner() { accel action i "$META_E" | sed -n 's/.*"data":\[\["\([^"]*\)".*/\1/p' || true; }
+give_meta_e() { # component, shown name
+    accel doRegister as 4 "$1" _launch "$2" "$2" >/dev/null &&
+        accel setForeignShortcut asai 4 "$1" _launch "$2" "$2" 1 "$META_E" >/dev/null
+}
+take_meta_e() { accel setForeignShortcut asai 4 "$1" _launch "$2" "$2" 0 >/dev/null; }
+
+turn_on() {
+    [[ -x $EXE ]] || die "$EXE is not installed"
+    local before owner=''
+    before="$(current)"
+    if is_kde; then owner="$(meta_e_owner)"; fi
+    if [[ $before != "$ID" || ! -f $SAVED ]]; then
+        mkdir -p "$STATE"
+        [[ $before == "$ID" ]] && before=''
+        printf 'folders=%s\nmeta_e=%s\n' "$before" "$owner" > "$SAVED"
+    fi
+    # An entry the app wrote for a copy run from elsewhere (the AppImage) would hide the package's.
+    if [[ -f $ENTRY ]] && ! grep -Eq "^Exec=\"?$EXE\"?( |\$)" "$ENTRY"; then
+        mv "$ENTRY" "$ENTRY.old"
+        say "An older rustyfiles entry was set aside: $ENTRY.old"
+    fi
+    set_folders "$ID"
+    mkdir -p "${SERVICE%/*}"
+    printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=%s --no-window\n' "$EXE" > "$SERVICE"
+    refresh
+    [[ $(current) == "$ID" ]] || die "folders still open with '$(current)'"
+    say "Folders now open in rustyfiles."
+    local answering
+    answering="$(folder_service_owner)"
+    if [[ -z $answering || $answering == rustyfiles ]]; then
+        say "\"Show in folder\" opens rustyfiles."
+    else
+        say "\"Show in folder\" opens rustyfiles once $answering has ended: log out and back in."
+    fi
+
+    is_kde || return 0
+    case "$owner" in
+        "$ID") say "Meta+E opens rustyfiles." ;;
+        '' | "$DOLPHIN")
+            if [[ $owner == "$DOLPHIN" ]]; then take_meta_e "$DOLPHIN" Dolphin || true; fi
+            give_meta_e "$ID" rustyfiles || true
+            if [[ $(meta_e_owner) == "$ID" ]]; then
+                say "Meta+E opens rustyfiles."
+            else
+                [[ $owner == "$DOLPHIN" ]] && { give_meta_e "$DOLPHIN" Dolphin || true; }
+                warn "Meta+E could not be changed. Set it in System Settings > Keyboard > Shortcuts > Add New > Application > rustyfiles."
+            fi ;;
+        *) warn "Meta+E belongs to '$owner' and was left alone." ;;
+    esac
+    if grep -qs "applications:$DOLPHIN" "$CONFIG/plasma-org.kde.plasma.desktop-appletsrc"; then
+        say "Dolphin is pinned to your panel by name: unpin it there and pin rustyfiles if you like."
+    fi
+}
+
+turn_off() {
+    local before owner
+    before="$(saved folders)"
+    owner="$(saved meta_e)"
+    if [[ -z $before && -f /usr/share/applications/$DOLPHIN ]]; then before=$DOLPHIN; fi
+    if [[ $(current) == "$ID" ]]; then
+        [[ -n $before ]] || die "no earlier file manager is known: choose one in your desktop's settings"
+        set_folders "$before"
+    fi
+    rm -f "$SERVICE"
+    refresh
+    if is_kde && [[ $(meta_e_owner) == "$ID" ]]; then
+        take_meta_e "$ID" rustyfiles || true
+        if [[ $owner == "$DOLPHIN" ]]; then give_meta_e "$DOLPHIN" Dolphin || warn "Meta+E could not be given back to Dolphin."; fi
+    fi
+    rm -f "$SAVED"
+    say "Folders open with $(current) again."
+}
+
+status() {
+    say "Folders:        $(current)"
+    say "Show in folder: $([[ -f $SERVICE ]] && echo rustyfiles || echo "the system's own")"
+    if is_kde; then say "Meta+E:         $(meta_e_owner)"; fi
+}
+
+[[ $EUID -ne 0 ]] || die "run this as yourself, not as root: the file manager is each user's own choice"
+command -v xdg-mime >/dev/null || die "xdg-utils is not installed"
+case "${1:-}" in
+    on) turn_on ;;
+    off) turn_off ;;
+    status) status ;;
+    *) say "Usage: rustyfiles-default on | off | status"; exit 2 ;;
+esac
