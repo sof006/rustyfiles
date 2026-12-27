@@ -152,6 +152,8 @@ impl Workspace {
     /// `None` for the tab in front.
     #[cfg(target_os = "linux")]
     pub(super) fn connect_network_place(&mut self, uri: String, password: Option<String>, open: Option<OpenConnected>, window: &mut Window, cx: &mut Context<Self>) {
+        // (set again by "Map network drive" after this; a place opened in another way is not pinned)
+        self.network_mapping = None;
         // a folder of a share, or a share (issue 6358): what is asked while it is being connected waits for that
         if let Some(share) = share_of(&uri) {
             if let Some(c) = self.network_opening.iter_mut().find(|c| c.busy && rf_win::gvfs::same_address(&c.share, &share)) {
@@ -193,6 +195,10 @@ impl Workspace {
                 let mut connected = true;
                 match result {
                     Ok(dir) => {
+                        if ws.network_mapping.as_ref() == Some(&uri) {
+                            ws.network_mapping = None;
+                            ws.set_pinned(PathBuf::from(&uri), true, cx);
+                        }
                         ws.places.update(cx, |p, cx| p.refresh(cx));
                         match open {
                             _ if left => {}

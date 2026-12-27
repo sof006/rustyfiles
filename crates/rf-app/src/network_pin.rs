@@ -136,6 +136,77 @@ mod linux {
             true
         }
 
+        /// "Map network drive": Windows has a window for it, here the address of a share is asked for. The share is connected, opened, and
+        /// pinned by its address, which connects it again after the next sign-in.
+        pub(crate) fn map_network_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            use crate::prompt::{Button, Kind};
+            let me = cx.entity().downgrade();
+            crate::prompt::show(
+                t!("Ağ sürücüsüne bağlan…").trim_end_matches('…').to_string(),
+                Some(t!("The shared folder to connect: \\\\server\\share or smb://server/share. To sign in as another user: smb://name@server/share. It stays in the sidebar under Pinned.").to_string()),
+                Some(("smb://".to_string(), "smb://server/share".to_string())),
+                vec![
+                    Button::new(t!("Bağlan"), Kind::Primary, move |text, window, cx| {
+                        let Some(address) = text.as_deref().and_then(gvfs::typed_share) else {
+                            return Err(t!("Type a server and a shared folder, such as smb://server/share").to_string());
+                        };
+                        let _ = me.update(cx, |ws, cx| {
+                            ws.connect_network_place(address.clone(), None, None, window, cx);
+                            ws.network_mapping = Some(address);
+                        });
+                        Ok(())
+                    }),
+                    Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        }
+
+        /// "Disconnect network drive": the pinned shares and the ones GVfs connected, to choose one from. A pinned one leaves the sidebar
+        /// too, as a mapped drive goes on Windows.
+        pub(crate) fn disconnect_network_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            let network = self.places.read(cx).network.clone();
+            // (KIOFuse cannot let go of one place)
+            let ours = |dir: &Path| gvfs::mount_label(dir).is_some();
+            let pins: Vec<(PathBuf, String)> = self.current_pins(cx).into_iter().filter_map(|p| in_pin(&p).map(|a| (p, a))).collect();
+            let mut rows: Vec<(String, Option<PathBuf>, Option<PathBuf>)> = Vec::new();
+            for (pin, address) in &pins {
+                let dir = mount_of(address, &network).filter(|d| ours(d));
+                // (a share another pin is in stays connected for that one)
+                let shared = pins.iter().any(|(p, a)| p != pin && gvfs::same_address(&gvfs::share_address(a), &gvfs::share_address(address)));
+                rows.push((address.clone(), Some(pin.clone()), dir.filter(|_| !shared).map(Path::to_path_buf)));
+            }
+            for (name, dir) in network.iter().filter(|(_, d)| ours(d)) {
+                if !pins.iter().any(|(_, a)| mount_of(a, &network) == Some(dir.as_path())) {
+                    rows.push((name.clone(), None, Some(dir.clone())));
+                }
+            }
+            if rows.is_empty() {
+                let title = t!("Ağ sürücüsü bağlantısını kes…").trim_end_matches('…').to_string();
+                return crate::prompt::notice(title, t!("No network drive is connected from here.").to_string(), window, cx);
+            }
+            let me = cx.entity().downgrade();
+            let items = rows
+                .into_iter()
+                .map(|(name, pin, dir)| {
+                    let me = me.clone();
+                    Item::action(name, MenuIcon::Lucide(L::Eject), move |w, cx| {
+                        let (pin, dir) = (pin.clone(), dir.clone());
+                        let _ = me.update(cx, |ws, cx| {
+                            if let Some(pin) = pin {
+                                ws.set_pinned(pin, false, cx);
+                            }
+                            if let Some(dir) = dir {
+                                ws.disconnect_network_place(dir, w, cx);
+                            }
+                        });
+                    })
+                })
+                .collect();
+            crate::fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        }
+
         /// The menu of a pinned address: it has no path while it is not connected, so none of the rows that work on one.
         pub(crate) fn address_menu(&mut self, path: PathBuf, address: String, window: &mut Window, cx: &mut Context<Self>) {
             let me = cx.entity().downgrade();

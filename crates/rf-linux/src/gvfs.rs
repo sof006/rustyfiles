@@ -107,6 +107,22 @@ fn decoded(part: &str) -> Option<String> {
     Some(unescape(part)).filter(|s| !s.chars().any(|c| c.is_control() || c == '\u{FFFD}'))
 }
 
+/// The share, or the folder below one, a person typed for "Map network drive": an address, or a path as Windows writes it
+/// (`\\nas\docs`), or `nas/docs` alone. `None` when it names no share.
+pub fn typed_share(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.contains("://") {
+        return folder_address(text);
+    }
+    let path = text.replace('\\', "/");
+    // (a path of this computer is no share)
+    if path.starts_with('/') && !path.starts_with("//") {
+        return None;
+    }
+    // (a name is typed as it is seen: its `%` is no code)
+    folder_address(&format!("smb://{}", path.trim_start_matches('/').replace('%', "%25")))
+}
+
 /// The names in a [`folder_address`], the share first.
 pub fn address_folders(address: &str) -> Vec<String> {
     let folders = address.get(6..).and_then(|r| r.split_once('/')).map_or("", |(_, f)| f);
@@ -263,6 +279,15 @@ fn list_with_password(root: &str, password: &str, limit: Duration) -> anyhow::Re
     anyhow::bail!("{root}: {}", if reason.is_empty() { "could not connect" } else { reason })
 }
 
+/// Whether GVfs is here with its part for `uri`'s scheme. `gio` alone does not say so: it comes with GLib, and the SMB part is a
+/// package of its own (Arch's gvfs-smb).
+pub(crate) fn can_mount(uri: &str) -> bool {
+    let scheme = uri.trim().split("://").next().unwrap_or("").to_ascii_lowercase();
+    let part = if scheme == "davs" { "dav" } else { &scheme };
+    let data = crate::openwith::xdg_list("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
+    data.split(':').any(|d| Path::new(d).join("gvfs/mounts").join(format!("{part}.mount")).is_file())
+}
+
 /// Where GVfs shows its mounts (`/run/user/1000/gvfs`).
 fn root() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("gvfs"))
@@ -273,13 +298,19 @@ fn root() -> Option<PathBuf> {
 pub fn mount(uri: &str, limit: Duration) -> anyhow::Result<PathBuf> {
     let uri = uri.trim();
     anyhow::ensure!(is_uri(uri), "not a network address: {uri}");
+    let server = server_root(Path::new(uri));
+    // (a server's shares are listed from its address where GVfs can: a share opened from that list is connected by itself, and asks
+    // for its password. In KIO's folder of the server it was an ordinary folder that could only refuse)
+    if let Some(root) = server.as_ref().filter(|_| can_mount(uri)) {
+        return Ok(root.into());
+    }
     // (on KDE, KIO first: the logins KDE already has)
     if let Some(p) = crate::kio::mount(uri)? {
         return Ok(p);
     }
     // (a server has no folder of its own in GVfs, and mounting it again fails with "already mounted": its shares are listed
     // instead, from the address itself, issue 5396)
-    if let Some(root) = server_root(Path::new(uri)) {
+    if let Some(root) = server {
         return Ok(root.into());
     }
     if let Some(p) = local_path(uri, limit) {
@@ -661,6 +692,19 @@ pub fn is_mounted_path(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_is_read_as_people_type_it() {
+        let typed = |t: &str| typed_share(t);
+        assert_eq!(typed(r"\\nas\docs").as_deref(), Some("smb://nas/docs"));
+        assert_eq!(typed(r" \\192.168.1.5\My Files\2026\ ").as_deref(), Some("smb://192.168.1.5/My%20Files/2026"));
+        assert_eq!(typed("//nas/docs").as_deref(), Some("smb://nas/docs"));
+        assert_eq!(typed("nas/100%").as_deref(), Some("smb://nas/100%25"));
+        assert_eq!(typed("smb://ana:secret@nas/My%20Files").as_deref(), Some("smb://ana@nas/My%20Files"), "never a password");
+        for none in ["", "smb://", "smb://nas", r"\\nas", "nas", "/home/ana", "https://nas/docs", r"\\nas\docs\..\x"] {
+            assert_eq!(typed(none), None, "{none}");
+        }
+    }
 
     #[test]
     fn network_addresses_are_told_apart() {
