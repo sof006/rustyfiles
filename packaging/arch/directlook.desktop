@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DirectLook
+Comment=Quick preview of rustyfiles
+Exec=/usr/bin/rustyfiles --directlook %f
+Icon=rustyfiles-directlook
+Terminal=false
+NoDisplay=true
+StartupWMClass=com.rustyfiles.directlook

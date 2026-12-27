@@ -1,0 +1,7 @@
+post_install() {
+  echo "To open folders in rustyfiles instead of your current file manager, run (not as root): rustyfiles-default on"
+}
+
+pre_remove() {
+  echo "If rustyfiles is your default file manager, 'rustyfiles-default off' gives the place back. Run it before removing the package."
+}

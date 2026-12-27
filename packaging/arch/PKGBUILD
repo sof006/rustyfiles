@@ -1,0 +1,44 @@
+# Builds the Arch Linux package from this tree (no source=(): the repository is already here).
+# Usage: cd packaging/arch && makepkg -f
+# RUSTYFILES_BIN=/path/to/rustyfiles packages a program that is built already, instead of building it.
+pkgname=rustyfiles
+# pkgver cannot hold a '-': 1.3.5-beta.2 becomes 1.3.5beta.2, which pacman orders before 1.3.5.
+pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../../Cargo.toml" | head -n1 | tr -d '-')
+pkgrel=3
+pkgdesc='A file manager that never waits on the disk'
+arch=('x86_64')
+url='https://github.com/gelenmedya/rustyfiles'
+license=('MIT')
+# Depends of build-deb.sh with Arch's names; Vulkan and Wayland/EGL are loaded when the program runs.
+depends=('bash' 'gcc-libs' 'glibc' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'ttf-font'
+         'vulkan-icd-loader' 'vulkan-driver' 'wayland' 'libglvnd' 'xdg-utils')
+optdepends=('kio-fuse: network folders on KDE Plasma, with the logins KDE knows'
+            'kio-extras: SMB shares on KDE Plasma'
+            'gvfs-smb: SMB shares, and signing in to the ones with a password'
+            'gvfs: network folders and phones on other desktops'
+            'glib2: gio, used for the trash and network folders'
+            'ffmpeg: video thumbnails and conversion')
+options=('!lto' '!debug' '!strip')
+install=rustyfiles.install
+
+if [[ -z ${RUSTYFILES_BIN:-} ]]; then makedepends=('rust' 'clang' 'pkgconf' 'git'); fi
+
+build() {
+  [[ -z ${RUSTYFILES_BIN:-} ]] || return 0
+  cd "$startdir/../.."
+  cargo build --release --locked -p rf-app --bin rustyfiles
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "${RUSTYFILES_BIN:-target/release/rustyfiles}" "$pkgdir/usr/bin/rustyfiles"
+  install -Dm755 packaging/arch/rustyfiles-default "$pkgdir/usr/bin/rustyfiles-default"
+  # Named after the window's app id: Plasma finds the taskbar icon by it, and the app's own "default file manager" switch looks for it.
+  install -Dm644 packaging/linux/rustyfiles.desktop "$pkgdir/usr/share/applications/com.rustyfiles.linux.desktop"
+  install -Dm644 crates/rf-app/assets/rustyfiles.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/rustyfiles.png"
+  install -Dm644 crates/rf-app/assets/rustyfiles.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/rustyfiles.svg"
+  # The preview (DirectLook) has a window id of its own: without an entry of that name it has the desktop's blank icon.
+  install -Dm644 packaging/arch/directlook.desktop "$pkgdir/usr/share/applications/com.rustyfiles.directlook.desktop"
+  install -Dm644 crates/rf-app/assets/directlook.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/rustyfiles-directlook.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
