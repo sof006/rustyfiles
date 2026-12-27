@@ -950,6 +950,9 @@ pub struct Workspace {
     /// Linux: the shares a folder is being opened in (issue 6358). Two connections to one share at once fail in GVfs.
     #[cfg(target_os = "linux")]
     network_opening: Vec<address_cmd::Connecting>,
+    /// The address "Map network drive" is connecting: pinned once it is there.
+    #[cfg(target_os = "linux")]
+    network_mapping: Option<String>,
     images: Entity<ImageCache>,
     ops: Entity<crate::status_center::Ops>,
     preview: Entity<Preview>,
@@ -3642,6 +3645,8 @@ impl Workspace {
             places,
             #[cfg(target_os = "linux")]
             network_opening: Vec::new(),
+            #[cfg(target_os = "linux")]
+            network_mapping: None,
             images,
             ops,
             preview,
@@ -8561,11 +8566,26 @@ impl Workspace {
         self.sidebar_menu_at(path, shift, window.mouse_position(), window, cx);
     }
 
+    /// Windows' own Map network drive (Linux: network_pin.rs).
+    #[cfg(not(target_os = "linux"))]
+    fn map_network_drive(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        let owner = Self::hwnd(window).unwrap_or(0);
+        std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
+    }
+
+    /// Windows' own Disconnect network drive (Linux: network_pin.rs).
+    #[cfg(not(target_os = "linux"))]
+    fn disconnect_network_drive(&mut self, window: &mut Window, _: &mut Context<Self>) {
+        let owner = Self::hwnd(window).unwrap_or(0);
+        std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
+    }
+
     /// The menu of a right click on Network (the sidebar's entry and heading, Home's network heading, the crumb): Open, the Windows
     /// network windows (what Explorer's Network > Properties opens, the adapters, Settings, Advanced sharing), Windows' own Map and
     /// Disconnect network drive, and the FTP connections. Each Windows window is started off the interface's thread.
     fn network_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::fluent_menu::{Item, Menu, MenuIcon};
+        #[cfg(not(target_os = "linux"))]
         use rf_win::network::{NetCmd, run_net_command};
         let me = cx.entity().downgrade();
         let net = Location::Shell { parsing: rf_win::shellfolder::NETWORK.to_string(), name: t!("Ağ").to_string() };
@@ -8576,6 +8596,13 @@ impl Workspace {
                 let _ = me.update(cx, |ws, cx| f(ws, loc, w, cx));
             }
         };
+        let drive = |f: fn(&mut Workspace, &mut Window, &mut Context<Workspace>)| {
+            let me = me.clone();
+            move |w: &mut Window, cx: &mut App| {
+                let _ = me.update(cx, |ws, cx| f(ws, w, cx));
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let cmd = |label: &'static str, icon: L, c: NetCmd| Item::action(label, MenuIcon::Lucide(icon), move |_, _| run_net_command(c));
         // the FTP connections the user has: network locations and pinned folders that are ftp:// addresses (read already by the
         // places' background reading, nothing is read here)
@@ -8590,20 +8617,21 @@ impl Workspace {
             Item::action(t!("Aç"), MenuIcon::Lucide(L::SquareArrowOutUpRight), go(|ws, l, w, cx| ws.navigate(l, w, cx), net.clone())),
             Item::action(t!("Yeni sekmede aç"), MenuIcon::Lucide(L::SquarePlus), go(|ws, l, w, cx| ws.open_tab_as_set(l, false, w, cx), net)),
             Item::Separator,
+            // (Windows' own windows: Linux has none of them, and the rows did nothing there)
+            #[cfg(not(target_os = "linux"))]
             cmd(t!("Özellikler (Ağ ve Paylaşım Merkezi)"), L::Wrench, NetCmd::SharingCenter),
+            #[cfg(not(target_os = "linux"))]
             cmd(t!("Ağ bağlantıları (bağdaştırıcılar)"), L::Network, NetCmd::Adapters),
+            #[cfg(not(target_os = "linux"))]
             cmd(t!("Windows ağ ayarları"), L::Settings, NetCmd::Settings),
+            #[cfg(not(target_os = "linux"))]
             cmd(t!("Gelişmiş paylaşım ayarları"), L::Share2, NetCmd::AdvancedSharing),
+            #[cfg(not(target_os = "linux"))]
             Item::Separator,
-            Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::HardDrive), |w, _| {
-                let owner = Self::hwnd(w).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
-            }),
-            Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::HardDrive), |w, _| {
-                let owner = Self::hwnd(w).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
-            }),
+            Item::action(t!("Ağ sürücüsüne bağlan…"), MenuIcon::Lucide(L::HardDrive), drive(Self::map_network_drive)),
+            Item::action(t!("Ağ sürücüsü bağlantısını kes…"), MenuIcon::Lucide(L::HardDrive), drive(Self::disconnect_network_drive)),
             Item::Separator,
+            #[cfg(not(target_os = "linux"))]
             cmd(t!("FTP ayarları"), L::Server, NetCmd::AddLocation),
             Item::sub(t!("FTP bağlantıları"), MenuIcon::Lucide(L::Globe), ftp),
         ];
@@ -15530,14 +15558,8 @@ impl Render for Workspace {
             // (issue 46: "Clicking on map network drive crashes and closes the explorer window").
             .on_action(cx.listener(|_, _: &RestartApp, _, cx| crate::restart(cx)))
             .on_action(cx.listener(|this, _: &SaveSession, window, cx| this.save_named_session(window, cx)))
-            .on_action(cx.listener(|_, _: &MapNetworkDrive, window, _| {
-                let owner = Self::hwnd(window).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
-            }))
-            .on_action(cx.listener(|_, _: &DisconnectNetworkDrive, window, _| {
-                let owner = Self::hwnd(window).unwrap_or(0);
-                std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));
-            }))
+            .on_action(cx.listener(|this, _: &MapNetworkDrive, window, cx| this.map_network_drive(window, cx)))
+            .on_action(cx.listener(|this, _: &DisconnectNetworkDrive, window, cx| this.disconnect_network_drive(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.nav_history(window, cx, |v, cx| v.forward(cx))))
             .on_action(cx.listener(|this, _: &GoUp, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
             .on_action(cx.listener(|this, _: &GoHome, window, cx| this.navigate(Location::Home, window, cx)))

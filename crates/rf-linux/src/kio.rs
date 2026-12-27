@@ -1,6 +1,7 @@
 //! Network places on a KDE desktop through KIOFuse: `org.kde.KIOFuse.VFS.mountUrl` shows a KIO address (`smb://server`) as an
 //! ordinary folder under `$XDG_RUNTIME_DIR/kio-fuse-XXXXXX/<scheme>/<server>/…`. Logins are the ones KDE already has: KIOFuse
-//! asks for none itself. Asked over D-Bus with `busctl`, as gvfs.rs runs `gio`. GVfs stays the way everywhere else.
+//! asks for none itself, so a place that wants another one goes to GVfs, whose questions rustyfiles answers. Asked over D-Bus with
+//! `busctl`, as gvfs.rs runs `gio`. GVfs stays the way everywhere else.
 //!
 //! KIOFuse has no way to unmount one place, so these have no "Disconnect".
 
@@ -47,6 +48,14 @@ fn is_unavailable(err: &str) -> bool {
     err.contains("was not provided by any .service files") || err.contains("ServiceUnknown") || err.contains("not activatable")
 }
 
+/// KIO could not open `uri`: GVfs is asked next, where rustyfiles can ask for the password. WHY AFTER ANY ERROR: KIO does not say that a
+/// login is missing. It was "Operation not permitted" on one desktop and "Input/output error" on another for the same share.
+/// Without GVfs only KDE's own programs can sign in.
+fn failed(uri: &str, why: &str) -> anyhow::Result<Option<PathBuf>> {
+    anyhow::ensure!(crate::gvfs::can_mount(uri), "{uri}: {why}. If it wants a password: install gvfs-smb to sign in here, or sign in to it once in Dolphin");
+    Ok(None)
+}
+
 /// How long the first reading of a mounted folder may take.
 const READ_LIMIT: Duration = Duration::from_secs(30);
 
@@ -60,7 +69,8 @@ pub(crate) fn first_read(dir: PathBuf) -> std::io::Result<()> {
     rx.recv_timeout(READ_LIMIT).unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the server did not answer in time")))
 }
 
-/// Mounts `uri` through KIOFuse. `Ok(None)`: not for KIO (not KDE, another scheme, no KIOFuse), so GVfs is asked.
+/// Mounts `uri` through KIOFuse. `Ok(None)`: not for KIO (not KDE, another scheme, no KIOFuse, a place KIO could not open), so
+/// GVfs is asked.
 /// Blocking: run it off the UI thread.
 pub fn mount(uri: &str) -> anyhow::Result<Option<PathBuf>> {
     let Some(url) = kio_url(uri).filter(|_| on_kde()) else { return Ok(None) };
@@ -80,14 +90,15 @@ pub fn mount(uri: &str) -> anyhow::Result<Option<PathBuf>> {
         if is_unavailable(&err) {
             return Ok(None);
         }
-        anyhow::bail!("{uri}: {}", err.trim().rsplit(": ").next().unwrap_or("could not connect"));
+        return failed(uri, err.trim().rsplit(": ").next().unwrap_or("could not connect"));
     }
     let dir = reply_path(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| anyhow::anyhow!("{uri}: KIOFuse gave no folder"))?;
     // (KIOFuse answers with a folder even for a share the server does not have)
     match first_read(dir.clone()) {
         Ok(()) => Ok(Some(dir)),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => anyhow::bail!("{uri}: the server refused access; sign in to it once in Dolphin, then try again"),
-        Err(e) => anyhow::bail!("{uri}: {e}"),
+        // (a server that does not answer would only be waited for once more)
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => anyhow::bail!("{uri}: {e}"),
+        Err(e) => failed(uri, &e.to_string()),
     }
 }
 
