@@ -21,6 +21,10 @@ pub fn window_options() -> WindowOptions {
         // Request client-side decorations on Linux so SSD-capable compositors
         // (such as KWin) do not stack a native title bar above the app's own.
         window_decorations: Some(WindowDecorations::Client),
+        // The desktop finds a window's name and icon by this. Only the main window said it: Properties and the other windows had the
+        // desktop's blank icon in the taskbar.
+        #[cfg(target_os = "linux")]
+        app_id: Some("com.rustyfiles.linux".into()),
         ..Default::default()
     }
 }
